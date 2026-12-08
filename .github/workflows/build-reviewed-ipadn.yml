@@ -1,0 +1,96 @@
+name: Build iPadn v2.3.5 Lite
+
+on:
+  push:
+    branches: [codex/ipadn-v235-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      SOURCE_COMMIT: c7be4032b9bd1599f5e03a8f49bd130920790a70
+      ZIPFOUNDATION_COMMIT: 02b6abe5f6eef7e3cbd5f247c5cc24e246efcfe0
+      IPADN_REQUIRE_NATIVE: '1'
+      IPADN_REQUIRE_MACPKG: '1'
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: iPadn-iOS
+        shell: bash
+    steps:
+      - name: Check out the reviewed upstream commit
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: mengangs/ipadn
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version: '1.26.5'
+          cache: false
+
+      - name: Verify the source and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          go version
+          rustc --version
+          rustup target add aarch64-apple-ios
+
+      - name: Verify vendor hashes and run offline checks
+        run: |
+          python3 scripts/assemble_runtime.py
+          python3 scripts/verify_project.py
+          python3 -I scripts/compile_reveal_animations.py --check
+          node scripts/runtime_smoke_test.cjs
+          python3 ../tools/run_record_store_checks.py
+
+      - name: Build the unsigned Lite IPA
+        run: |
+          swiftpm_dir=iPadn.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          mkdir -p "$swiftpm_dir"
+          cat > "$swiftpm_dir/Package.resolved" <<EOF
+          {"pins":[{"identity":"zipfoundation","kind":"remoteSourceControl","location":"https://github.com/weichsel/ZIPFoundation.git","state":{"revision":"$ZIPFOUNDATION_COMMIT","version":"0.9.19"}}],"version":2}
+          EOF
+          bash scripts/build_unsigned_ipa.sh
+          python3 - "$swiftpm_dir/Package.resolved" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          pins = json.loads(Path(sys.argv[1]).read_text())['pins']
+          assert len(pins) == 1 and pins[0]['identity'] == 'zipfoundation', pins
+          assert pins[0]['state']['revision'] == os.environ['ZIPFOUNDATION_COMMIT'], pins
+          PY
+          python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-2.3.5-lite-ci-unsigned.ipa
+          python3 scripts/verify_ipa.py --lite --min-sdk 26.0 build/iPadn-2.3.5-lite-ci-unsigned.ipa
+          cd build
+          shasum -a 256 iPadn-2.3.5-lite-ci-unsigned.ipa > SHA256SUMS
+          {
+            printf 'Upstream source %s\n' "$SOURCE_COMMIT"
+            printf 'Workflow commit %s\n' "$GITHUB_SHA"
+            printf 'ZIPFoundation %s\n' "$ZIPFOUNDATION_COMMIT"
+            xcodebuild -version
+            sw_vers
+            go version
+            rustc --version
+          } > build-provenance.txt
+
+      - name: Upload the verified unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ipadn-v2.3.5-lite
+          path: |
+            iPadn-iOS/build/iPadn-2.3.5-lite-ci-unsigned.ipa
+            iPadn-iOS/build/SHA256SUMS
+            iPadn-iOS/build/build-provenance.txt
+            iPadn-iOS/build/ipa-lite-verification.json
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

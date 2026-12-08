@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 35
     env:
       SOURCE_COMMIT: c7be4032b9bd1599f5e03a8f49bd130920790a70

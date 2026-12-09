@@ -2108,6 +2108,7 @@
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/libCoreADI.so",
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/libstoreservicescore.so",
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/sap-signer.js",
+				"$(SRCROOT)/iPadn/Resources/SAPRuntime/sap-webview.js",
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/sap.wasm",
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/unicorn_x86.js",
 				"$(SRCROOT)/iPadn/Resources/SAPRuntime/wasm_exec.js",

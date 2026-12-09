@@ -127,10 +127,10 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             let setup = try await evaluate("reportStage(1); return await sapPrepare(guid, certificate);",
                                            ["guid": guid, "certificate": certificate.base64EncodedString()])
             let reply = try await self.appleHandshake(.sapSetup, body: try Self.handshakeBytes(setup))
-            _ = try await evaluate("return sapFinish(reply);", ["reply": reply.base64EncodedString()])
+            _ = try await evaluate("return await sapFinish(reply);", ["reply": reply.base64EncodedString()])
             return try await evaluate("""
                 try { reportStage(2); return await sapSign(body); }
-                finally { sapClose(); }
+                finally { await sapClose(); }
                 """, ["body": data.base64EncodedString()])
         }
         guard let signature = Data(base64Encoded: result), !signature.isEmpty,

@@ -6,25 +6,36 @@
 (function (root) {
   "use strict";
 
-  // WebRTC is not covered by all WebKit resource filters. Disable peer
-  // connection constructors before loading either bundled execution engine.
-  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCIceGatherer"]) {
-    Object.defineProperty(root, name, { value: undefined, configurable: false, writable: false });
-  }
+  const inWorker = typeof document === "undefined" && typeof root.importScripts === "function";
+  const SCRIPT_BASE_URL = new URL(".", inWorker ? root.location.href : (document.currentScript?.src || document.baseURI)).href;
+  const workerScripts = ["unicorn_x86.js", "wasm_exec.js"].map(name => new URL(name, SCRIPT_BASE_URL).href);
+  const workerData = ["sap.wasm", "libCoreADI.so", "libstoreservicescore.so"].map(name => new URL(name, SCRIPT_BASE_URL).href);
 
-  root.reportStage = index => {
-    if (Number.isInteger(index) && index >= 1 && index <= 2) {
-      root.webkit?.messageHandlers?.progress?.postMessage(index);
+  if (inWorker) {
+    const fetchLocal = root.fetch.bind(root);
+    const importLocal = root.importScripts.bind(root);
+    Object.defineProperty(root, "fetch", {
+      value(url, options) {
+        if (typeof url !== "string" || !workerData.includes(url) || options?.body != null ||
+            (options?.method != null && options.method !== "GET")) {
+          return Promise.reject(new Error("SAP Worker only reads bundled resources"));
+        }
+        return fetchLocal(url, { method: "GET", cache: "no-store", credentials: "omit", redirect: "error" });
+      },
+      configurable: false, writable: false
+    });
+    Object.defineProperty(root, "importScripts", {
+      value(...urls) {
+        if (urls.some(url => !workerScripts.includes(url))) throw new Error("Unexpected SAP Worker script");
+        importLocal(...urls);
+      },
+      configurable: false, writable: false
+    });
+    for (const name of ["WebSocket", "EventSource", "WebTransport", "XMLHttpRequest", "RTCPeerConnection",
+                        "webkitRTCPeerConnection", "RTCIceGatherer", "Worker", "SharedWorker", "BroadcastChannel"]) {
+      Object.defineProperty(root, name, { value: undefined, configurable: false, writable: false });
     }
-  };
-
-  const SCRIPT_BASE_URL = (() => {
-    const script = typeof document === "undefined" ? null : document.currentScript;
-    const base = script && script.src
-      ? script.src
-      : (typeof document === "undefined" ? "./" : document.baseURI);
-    return new URL(".", base).href;
-  })();
+  }
   const NATIVE_MEMORY_SHIMS = new Set([
     "_malloc", "_malloc_good_size", "_calloc", "_free",
     "_memcpy", "_memmove", "_memset", "___bzero",
@@ -57,6 +68,7 @@
   }
 
   function loadScript(url) {
+    if (inWorker) return Promise.resolve().then(() => root.importScripts(url));
     return new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = url;
@@ -1181,4 +1193,20 @@
   root.sapStoreProofHeaders = sapStoreProofHeaders;
   root.sapStorePrepareProvision = sapStorePrepareProvision;
   root.sapStoreFinishProvision = sapStoreFinishProvision;
+  if (inWorker) {
+    const methods = {
+      loadSapSigner, sapPrepare, sapFinish, sapSign, sapClose, sapGenerateKBSync,
+      sapStoreProofHeaders, sapStorePrepareProvision, sapStoreFinishProvision
+    };
+    root.addEventListener("message", async event => {
+      const { id, method, args } = event.data || {};
+      if (!Number.isSafeInteger(id) || !Object.hasOwn(methods, method) || !Array.isArray(args)) return;
+      try {
+        const value = await methods[method](...args);
+        root.postMessage({ id, value });
+      } catch (error) {
+        root.postMessage({ id, error: String(error?.message || "SAP Worker failed") });
+      }
+    });
+  }
 })(typeof globalThis === "undefined" ? window : globalThis);

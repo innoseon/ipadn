@@ -364,7 +364,7 @@ final class LoopbackServer: @unchecked Sendable {
                 return
             }
             sendFile(connection, url: root.appendingPathComponent(parts[1]),
-                     range: headers["range"], head: method == "HEAD", extraHeaders: SAPPagePolicy.responseHeaders)
+                     range: headers["range"], head: method == "HEAD", extraHeaders: SAPPagePolicy.responseHeaders(resource: parts[1]))
             return
         }
         if parts.count == 2, parts[0] == "data" {

@@ -5,14 +5,21 @@ import WebKit
 /// only these files and exposes no Apple request proxy.
 enum SAPPagePolicy {
     static let resourceNames: Set<String> = [
-        "index.html", "sap-signer.js", "wasm_exec.js", "unicorn_x86.js", "sap.wasm", "libCoreADI.so", "libstoreservicescore.so"
+        "index.html", "sap-webview.js", "sap-signer.js", "wasm_exec.js", "unicorn_x86.js",
+        "sap.wasm", "libCoreADI.so", "libstoreservicescore.so"
     ]
-    static let responseHeaders = [
-        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'",
-        "X-Content-Type-Options": "nosniff",
-        "X-DNS-Prefetch-Control": "off",
-        "Referrer-Policy": "no-referrer"
-    ]
+
+    static func responseHeaders(resource: String) -> [String: String] {
+        // A dedicated Worker starts from the bundled signer script. Its own
+        // response policy denies subworkers; the page policy can start it.
+        let workers = resource == "index.html" ? "'self'" : "'none'"
+        return [
+            "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-src 'none'; worker-src \(workers); form-action 'none'; base-uri 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "X-DNS-Prefetch-Control": "off",
+            "Referrer-Policy": "no-referrer"
+        ]
+    }
 
     static func ruleSource(base: URL) throws -> String {
         let parts = base.path.split(separator: "/")

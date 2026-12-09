@@ -83,6 +83,7 @@ final class LoopbackServer: @unchecked Sendable {
     private let publicHost: String
     private let port: UInt16?
     private let compatibilityMode: Bool
+    private let servesSAPRuntime: Bool
     private let token = UUID().uuidString
     private var readyURL: URL?
     // Last read/write per connection; confined to queue. Idle connections are
@@ -92,16 +93,11 @@ final class LoopbackServer: @unchecked Sendable {
     var baseURL: URL? {
         lock.lock(); defer { lock.unlock() }; return readyURL
     }
-    private let upstreams: Set<String> = [
-        "https://s.mzstatic.com/sap/setupCert.plist",
-        "https://fpinit.itunes.apple.com/v1/signSapSetup/legacy",
-        "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
-    ]
-
     init(port: UInt16? = nil, compatibilityMode: Bool = false, identity: SecIdentity? = nil,
-         certificates: [SecCertificate] = [], publicHost: String = "127.0.0.1") {
+         certificates: [SecCertificate] = [], publicHost: String = "127.0.0.1", servesSAPRuntime: Bool = false) {
         self.port = port; self.compatibilityMode = compatibilityMode
         self.identity = identity; self.chain = certificates; self.publicHost = publicHost
+        self.servesSAPRuntime = servesSAPRuntime
     }
 
     private let startCoordinatorLock = NSLock()
@@ -336,7 +332,7 @@ final class LoopbackServer: @unchecked Sendable {
                 let start = boundary.upperBound
                 if buffer.count - start >= contentLength {
                     self.route(connection, method: String(first[0]), target: String(first[1]),
-                               headers: headers, body: Data(buffer[start..<(start + contentLength)]))
+                               headers: headers)
                     return
                 }
             }
@@ -344,9 +340,9 @@ final class LoopbackServer: @unchecked Sendable {
         }
     }
 
-    private func route(_ connection: NWConnection, method: String, target: String, headers: [String: String], body: Data) {
+    private func route(_ connection: NWConnection, method: String, target: String, headers: [String: String]) {
         guard let components = URLComponents(string: "http://localhost" + target) else { reply(connection, status: 400); return }
-        if compatibilityMode, ["GET", "HEAD"].contains(method), components.path.split(separator: "/").count == 1 {
+        if !servesSAPRuntime, compatibilityMode, ["GET", "HEAD"].contains(method), components.path.split(separator: "/").count == 1 {
             let name = String(components.path.dropFirst())
             lock.lock(); let file = compatibilityFiles[name]; lock.unlock()
             if let file = file {
@@ -356,42 +352,21 @@ final class LoopbackServer: @unchecked Sendable {
         guard components.path.hasPrefix("/\(token)/") else { InstallLog.shared.add("\(method) unknown path: 404"); reply(connection, status: 404); return }
         let path = String(components.path.dropFirst(token.count + 2))
         if method == "OPTIONS" { reply(connection, status: 204); return }
-        if path == "proxy" {
-            let isFinish = components.queryItems?.first(where: { $0.name == "url" })?.value?.hasSuffix("/finish") == true
-            guard let address = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                  upstreams.contains(address), let url = URL(string: address),
-                  (method == "GET" && address.hasSuffix("setupCert.plist")) ||
-                  (method == "POST" && (address.hasSuffix("/legacy") || isFinish)) else { reply(connection, status: 403); return }
-            Task {
-                do {
-                    let proxyHeaders = isFinish
-                        ? ["Content-Type": "application/x-apple-plist", "Accept": "*/*"]
-                        : ["Content-Type": "application/x-plist"]
-                    let (rawData, response) = try await HTTPClient.shared.request(
-                        url, method: method,
-                        body: method == "POST" ? body : nil,
-                        headers: proxyHeaders,
-                        allowRedirects: !isFinish
-                    )
-                    var outData = rawData
-                    var outType = response.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-                    if isFinish,
-                       let dict = try? ApplePropertyList.dictionary(rawData),
-                       let xmlData = try? HTTPClient.encodePlist(dict) {
-                        outData = xmlData
-                        outType = "application/x-apple-plist"
-                    }
-                    self.reply(connection, status: response.statusCode, body: outData, contentType: outType)
-                } catch let statusError as HTTPStatusError {
-                    self.reply(connection, status: statusError.code, body: Data("上游状态异常".utf8))
-                } catch {
-                    self.reply(connection, status: 502, body: Data("签名上游请求失败".utf8))
-                }
-            }
-            return
-        }
         guard method == "GET" || method == "HEAD" else { reply(connection, status: 405); return }
         let parts = path.split(separator: "/").map(String.init)
+        if servesSAPRuntime {
+            // This listener is dedicated to the signer. Its only native capability
+            // is reading fixed resources; it never interprets upstream URLs or body data.
+            guard components.query == nil, parts.count == 2, parts[0] == "runtime",
+                  SAPPagePolicy.resourceNames.contains(parts[1]),
+                  let root = Bundle.main.url(forResource: "SAPRuntime", withExtension: nil) else {
+                reply(connection, status: 404)
+                return
+            }
+            sendFile(connection, url: root.appendingPathComponent(parts[1]),
+                     range: headers["range"], head: method == "HEAD", extraHeaders: SAPPagePolicy.responseHeaders)
+            return
+        }
         if parts.count == 2, parts[0] == "data" {
             lock.lock(); let resource = registeredData[parts[1]]; lock.unlock()
             guard let resource else { InstallLog.shared.add("\(method) data: 404"); reply(connection, status: 404); return }
@@ -401,10 +376,6 @@ final class LoopbackServer: @unchecked Sendable {
             var response = header
             if method != "HEAD" { response.append(resource.0) }
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
-        } else if parts.count == 2, parts[0] == "runtime", !parts[1].contains(".."),
-           let root = Bundle.main.url(forResource: "SAPRuntime", withExtension: nil),
-           ["index.html", "sap-signer.js", "wasm_exec.js", "unicorn_x86.js", "sap.wasm", "libCoreADI.so", "libstoreservicescore.so"].contains(parts[1]) {
-            sendFile(connection, url: root.appendingPathComponent(parts[1]), range: headers["range"], head: method == "HEAD")
         } else if parts.count == 3, parts[0] == "files" {
             lock.lock(); let file = registeredFiles[parts[1]]; lock.unlock()
             guard let file = file, file.lastPathComponent == parts[2] else { InstallLog.shared.add("\(method) package: 404"); reply(connection, status: 404); return }
@@ -413,7 +384,7 @@ final class LoopbackServer: @unchecked Sendable {
         } else { reply(connection, status: 404) }
     }
 
-    private func sendFile(_ connection: NWConnection, url: URL, range: String?, head: Bool, package: Bool = false) {
+    private func sendFile(_ connection: NWConnection, url: URL, range: String?, head: Bool, package: Bool = false, extraHeaders: [String: String] = [:]) {
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
@@ -421,7 +392,8 @@ final class LoopbackServer: @unchecked Sendable {
             do { selected = try range.map { try HTTPByteRange.parse($0, size: size) } }
             catch { reply(connection, status: 416, extra: ["Content-Range": "bytes */\(size)"]); return }
             let length = selected?.count ?? size
-            var extra = ["Accept-Ranges": "bytes"]
+            var extra = extraHeaders
+            extra["Accept-Ranges"] = "bytes"
             if let selected = selected { extra["Content-Range"] = "bytes \(selected.start)-\(selected.end)/\(size)" }
             let mime = ["html": "text/html; charset=utf-8", "js": "text/javascript", "wasm": "application/wasm", "ipa": "application/octet-stream", "plist": "application/xml", "png": "image/png"][url.pathExtension] ?? "application/octet-stream"
             let header = responseHeader(status: selected == nil ? 200 : 206, length: length, contentType: mime, extra: extra)

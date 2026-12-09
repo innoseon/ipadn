@@ -70,9 +70,10 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     @Published private(set) var stage = AppText.text("准备本地环境")
     @Published private(set) var stageIndex = 0
     @Published private(set) var startedAt = Date()
-    let server = LoopbackServer()
+    let server = LoopbackServer(servesSAPRuntime: true)
     private var operationID: UUID?
     private var navigation: CheckedContinuation<Void, Error>?
+    private var initialPage: URL?
     private var evaluation: CheckedContinuation<String, Error>?
     private var timeout: Task<Void, Never>?
     private var terminalError: Error?
@@ -119,12 +120,23 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         try Task.checkCancellation()
         if useCache, cacheSignature, let cached = signatureCache[key] { return cached }
         let revision = cacheRevision
-        let result = try await execute(title: AppText.text("验证请求"), script: """
-            reportStage(1);
-            await sapInitialize(guid, {proxyURL: proxy});
-            try { reportStage(2); return await sapSign(body); }
-            finally { await sapClose(); }
-            """, arguments: ["guid": guid, "body": data.base64EncodedString()], reuseRuntime: useCache)
+        // A view that receives the request body is discarded. It cannot carry
+        // credentials into a later operation that obtains Apple handshake data.
+        let result = try await executeOperation(title: AppText.text("验证请求"), reuseRuntime: false) { evaluate in
+            let certificate = try await self.appleHandshake(.certificate)
+            let setup = try await evaluate("reportStage(1); return await sapPrepare(guid, certificate);",
+                                           ["guid": guid, "certificate": certificate.base64EncodedString()])
+            let reply = try await self.appleHandshake(.sapSetup, body: try Self.handshakeBytes(setup))
+            _ = try await evaluate("return sapFinish(reply);", ["reply": reply.base64EncodedString()])
+            return try await evaluate("""
+                try { reportStage(2); return await sapSign(body); }
+                finally { sapClose(); }
+                """, ["body": data.base64EncodedString()])
+        }
+        guard let signature = Data(base64Encoded: result), !signature.isEmpty,
+              signature.base64EncodedString() == result else {
+            throw ToolError.message(AppText.text("验证组件返回了无效的签名"))
+        }
         if useCache, cacheSignature, revision == cacheRevision {
             if signatureCache.count >= 128 { signatureCache.removeAll() }
             signatureCache[key] = result
@@ -230,7 +242,7 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         let output = try await execute(title: AppText.text("验证设备"), script: """
             reportStage(1);
             reportStage(2);
-            return await sapStoreProofHeaders(state, {proxyURL: proxy});
+            return await sapStoreProofHeaders(state);
             """, arguments: ["state": stateJSON], reuseRuntime: useCache)
         let payload = try JSONDecoder().decode(StoreProofPayload.self, from: Data(output.utf8))
         if payload.state.identifier != existing.identifier || payload.state.files != existing.files {
@@ -254,11 +266,23 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         guard let stateJSON = String(data: stateData, encoding: .utf8) else {
             throw ToolError.message(AppText.text("设备验证状态编码失败"))
         }
-        let output = try await execute(title: AppText.text("验证设备"), script: """
-            reportStage(1);
-            reportStage(2);
-            return await sapStoreProvision(state, challenge, guid, {proxyURL: proxy});
-            """, arguments: ["state": stateJSON, "challenge": challenge, "guid": normalized], reuseRuntime: useCache)
+        let output = try await executeOperation(title: AppText.text("验证设备"), reuseRuntime: useCache) { evaluate in
+            let clientData = try await evaluate("""
+                reportStage(1);
+                return await sapStorePrepareProvision(state, challenge, guid);
+                """, ["state": stateJSON, "challenge": challenge, "guid": normalized])
+            _ = try Self.handshakeBytes(clientData)
+            let body = try HTTPClient.encodePlist(["clientData": clientData, "guid": normalized])
+            let reply = try await self.appleHandshake(.storeProvision, body: body)
+            let plist = try ApplePropertyList.dictionary(reply)
+            let protocolFields = (plist["Protocol"] as? [String: Any]) ?? plist
+            guard let setting = Self.proofField(protocolFields["settingInfo"]),
+                  let key = Self.proofField(protocolFields["transportKey"]) else {
+                throw ToolError.message(AppText.text("设备验证响应缺少必要字段"))
+            }
+            return try await evaluate("reportStage(2); return await sapStoreFinishProvision(setting, key);",
+                                      ["setting": setting, "key": key])
+        }
         let payload = try JSONDecoder().decode(StoreProofPayload.self, from: Data(output.utf8))
         guard payload.provisioned,
               let headers = payload.headers,
@@ -275,30 +299,74 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         saveRecord(StoreProofRecord(identifier: Self.randomStoreIdentifier(), files: [:]), for: normalized)
     }
 
+    private enum AppleHandshake: String {
+        case certificate = "https://s.mzstatic.com/sap/setupCert.plist"
+        case sapSetup = "https://fpinit.itunes.apple.com/v1/signSapSetup/legacy"
+        case storeProvision = "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
+    }
+
+    private static func handshakeBytes(_ encoded: String) throws -> Data {
+        guard let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count <= 1024 * 1024 else {
+            throw ToolError.message(AppText.text("验证组件返回了无效的握手数据"))
+        }
+        return bytes
+    }
+
+    private static func proofField(_ value: Any?) -> String? {
+        (value as? String) ?? (value as? Data)?.base64EncodedString()
+    }
+
+    private func appleHandshake(_ endpoint: AppleHandshake, body: Data? = nil) async throws -> Data {
+        guard let id = operationID else { throw CancellationError() }
+        try checkActive(id)
+        let isStore = endpoint == .storeProvision
+        let (bytes, response) = try await HTTPClient.shared.request(
+            URL(string: endpoint.rawValue)!,
+            method: endpoint == .certificate ? "GET" : "POST",
+            body: body,
+            headers: isStore ? ["Content-Type": "application/x-apple-plist", "Accept": "*/*"]
+                             : ["Content-Type": "application/x-plist"],
+            allowRedirects: false, timeoutInterval: 20
+        )
+        try checkActive(id)
+        let accepted = isStore ? response.statusCode == 200 : (200..<300).contains(response.statusCode)
+        guard accepted, !bytes.isEmpty else { throw HTTPStatusError(code: response.statusCode) }
+        if isStore, bytes.count > 1024 * 1024 { throw ToolError.message(AppText.text("设备验证响应过大")) }
+        return bytes
+    }
+
     private enum RuntimeRetry: Error { case coldStart }
+    private typealias Evaluation = @MainActor (String, [String: Any]) async throws -> String
+    private typealias RuntimeOperation = @MainActor (Evaluation) async throws -> String
 
     func execute(title: String, script: String, arguments: [String: Any], timeoutSeconds: UInt64 = 180, reuseRuntime: Bool = true) async throws -> String {
+        try await executeOperation(title: title, timeoutSeconds: timeoutSeconds, reuseRuntime: reuseRuntime) { evaluate in
+            try await evaluate(script, arguments)
+        }
+    }
+
+    private func executeOperation(title: String, timeoutSeconds: UInt64 = 180, reuseRuntime: Bool = true,
+                                  operation: RuntimeOperation) async throws -> String {
         do {
-            return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: reuseRuntime)
+            return try await executeAttempt(title: title, timeoutSeconds: timeoutSeconds, reuseRuntime: reuseRuntime, operation: operation)
         } catch {
-            // executeAttempt's defer must release the operation before a retry
-            // can acquire it. Retrying inside that attempt deadlocks on itself.
+            // executeAttempt releases the operation before the retry takes a turn.
             try Task.checkCancellation()
             if error is RuntimeRetry {
-                return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: false)
+                return try await executeAttempt(title: title, timeoutSeconds: timeoutSeconds, reuseRuntime: false, operation: operation)
             }
             let ns = error as NSError
             if ns.domain == NSURLErrorDomain && (ns.code == NSURLErrorCannotConnectToHost || ns.code == NSURLErrorNetworkConnectionLost) {
                 InstallLog.shared.add("SAPSigner loopback error (\(ns.code)), resetting server and retrying")
                 await server.reset()
                 discardIdleRuntime()
-                return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: false)
+                return try await executeAttempt(title: title, timeoutSeconds: timeoutSeconds, reuseRuntime: false, operation: operation)
             }
             throw error
         }
     }
 
-    private func executeAttempt(title: String, script: String, arguments: [String: Any], timeoutSeconds: UInt64 = 180, reuseRuntime: Bool = true) async throws -> String {
+    private func executeAttempt(title: String, timeoutSeconds: UInt64, reuseRuntime: Bool, operation: RuntimeOperation) async throws -> String {
         // One operation at a time: wait for the current one (for example a
         // background purchase sync) instead of failing the user's action.
         // Waiting in a queue, not polling: a busy background loop must not
@@ -321,6 +389,8 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             else {
                 let config = WKWebViewConfiguration()
                 config.websiteDataStore = .nonPersistent()
+                try await SAPPagePolicy.install(on: config.userContentController, base: base)
+                try checkActive(id)
                 web = WKWebView(frame: .zero, configuration: config)
             }
             reusableWebView = nil; reusableBase = nil
@@ -331,33 +401,21 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
                 let loadTimeout = max(45, min(timeoutSeconds, 90))
                 armTimeout(id: id, seconds: loadTimeout, error: SAPRuntimeError.loadTimeout)
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let page = base.appendingPathComponent("runtime/index.html")
                     navigation = continuation
-                    web.load(URLRequest(url: base.appendingPathComponent("runtime/index.html")))
+                    initialPage = page
+                    web.load(URLRequest(url: page))
                 }
             } else {
                 stage = AppText.text("复用本机验证组件")
             }
             try checkActive(id)
             armTimeout(id: id, seconds: timeoutSeconds, error: SAPRuntimeError.executionTimeout)
-            var values = arguments
-            values["proxy"] = base.appendingPathComponent("proxy").absoluteString
             let result: String
             do {
-                result = try await withCheckedThrowingContinuation { continuation in
-                    evaluation = continuation
-                    web.callAsyncJavaScript(script, arguments: values, in: nil, in: .page) { [weak self] result in
-                        Task { @MainActor in
-                            guard let self, self.operationID == id, let continuation = self.evaluation else { return }
-                            self.evaluation = nil
-                            switch result {
-                            case .success(let value):
-                                if let text = value as? String, !text.isEmpty { continuation.resume(returning: text) }
-                                else { continuation.resume(throwing: SAPRuntimeError.emptyResult) }
-                            case .failure(let err):
-                                continuation.resume(throwing: err)
-                            }
-                        }
-                    }
+                result = try await operation { script, values in
+                    try self.checkActive(id)
+                    return try await self.evaluate(script, arguments: values, web: web, id: id)
                 }
             } catch {
                 // Preserve explicit cancellation and timeout errors; neither is
@@ -376,6 +434,25 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             return result
         } onCancel: { [weak self] in
             Task { @MainActor in self?.stop(id: id, error: CancellationError()) }
+        }
+    }
+
+    private func evaluate(_ script: String, arguments: [String: Any], web: WKWebView, id: UUID) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            evaluation = continuation
+            web.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { [weak self] result in
+                Task { @MainActor in
+                    guard let self, self.operationID == id, let continuation = self.evaluation else { return }
+                    self.evaluation = nil
+                    switch result {
+                    case .success(let value):
+                        if let text = value as? String, !text.isEmpty { continuation.resume(returning: text) }
+                        else { continuation.resume(throwing: SAPRuntimeError.emptyResult) }
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
         }
     }
 
@@ -421,7 +498,7 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         }
     }
     private func finishNavigation(_ result: Result<Void, Error>) {
-        let continuation = navigation; navigation = nil
+        let continuation = navigation; navigation = nil; initialPage = nil
         continuation?.resume(with: result)
     }
     private func stop(id: UUID, error: Error) {
@@ -432,7 +509,6 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         continuation?.resume(throwing: error)
         timeout?.cancel()
         webView?.stopLoading()
-        webView?.loadHTMLString("<!doctype html><title>Stopped</title>", baseURL: nil)
         isPresented = false
     }
     func cancel() {
@@ -477,6 +553,17 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             : title == AppText.text("准备下载") ? AppText.text("生成下载授权数据")
             : title == AppText.text("验证设备") ? AppText.text("完成设备安全验证") : AppText.text("生成请求签名")
     }
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard webView === self.webView, action.targetFrame?.isMainFrame == true,
+              let expected = initialPage, action.request.url == expected else {
+            decisionHandler(.cancel)
+            return
+        }
+        initialPage = nil
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, terminalError == nil else { return }
         finishNavigation(.success(()))

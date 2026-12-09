@@ -6,8 +6,18 @@
 (function (root) {
   "use strict";
 
-  const CERTIFICATE_URL = "https://s.mzstatic.com/sap/setupCert.plist";
-  const SETUP_URL = "https://fpinit.itunes.apple.com/v1/signSapSetup/legacy";
+  // WebRTC is not covered by all WebKit resource filters. Disable peer
+  // connection constructors before loading either bundled execution engine.
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCIceGatherer"]) {
+    Object.defineProperty(root, name, { value: undefined, configurable: false, writable: false });
+  }
+
+  root.reportStage = index => {
+    if (Number.isInteger(index) && index >= 1 && index <= 2) {
+      root.webkit?.messageHandlers?.progress?.postMessage(index);
+    }
+  };
+
   const SCRIPT_BASE_URL = (() => {
     const script = typeof document === "undefined" ? null : document.currentScript;
     const base = script && script.src
@@ -15,7 +25,6 @@
       : (typeof document === "undefined" ? "./" : document.baseURI);
     return new URL(".", base).href;
   })();
-  const DEFAULT_PROXY_URL = new URL("../proxy", SCRIPT_BASE_URL).href;
   const NATIVE_MEMORY_SHIMS = new Set([
     "_malloc", "_malloc_good_size", "_calloc", "_free",
     "_memcpy", "_memmove", "_memset", "___bzero",
@@ -27,7 +36,6 @@
   ]);
 
   let runtimePromise = null;
-  let currentSigner = null;
   let kbsyncQueue = Promise.resolve();
 
   if (typeof WebAssembly === "object" && WebAssembly && WebAssembly.Table && WebAssembly.Table.prototype) {
@@ -151,101 +159,6 @@
     } catch (error) {
       runtimePromise = null;
       throw error;
-    }
-  }
-
-  function proxyURL(proxyBase, upstream) {
-    const target = new URL(proxyBase, document.baseURI);
-    target.search = "";
-    target.searchParams.set("url", upstream);
-    return target.href;
-  }
-
-  async function requestCertificate(proxyBase) {
-    const response = await fetch(proxyURL(proxyBase, CERTIFICATE_URL), { cache: "no-store" });
-    if (!response.ok) throw new Error("fetch SAP setup certificate failed: " + response.status);
-    return bytesToBase64(new Uint8Array(await response.arrayBuffer()));
-  }
-
-  async function exchangeSetup(proxyBase, requestBase64) {
-    const response = await fetch(proxyURL(proxyBase, SETUP_URL), {
-      method: "POST",
-      headers: { "Content-Type": "application/x-plist" },
-      body: base64ToBytes(requestBase64)
-    });
-    if (!response.ok) throw new Error("SAP setup request failed: " + response.status);
-    return bytesToBase64(new Uint8Array(await response.arrayBuffer()));
-  }
-
-  class SapSigner {
-    constructor(guid, options) {
-      if (typeof guid !== "string" || guid.trim().length === 0) {
-        throw new TypeError("guid must be a non-empty string");
-      }
-
-      this.guid = guid;
-      this.options = options || {};
-      this.queue = Promise.resolve();
-      this.initialized = false;
-    }
-
-    enqueue(operation) {
-      const result = this.queue.then(operation);
-      this.queue = result.catch(() => {});
-      return result;
-    }
-
-    initialize() {
-      return this.enqueue(async () => {
-        if (this.initialized) throw new Error("SAP signer is already initialized");
-        await initialize(this.options);
-
-        try {
-          const proxyBase = this.options.proxyURL || DEFAULT_PROXY_URL;
-          const certificate = await requestCertificate(proxyBase);
-          const preparation = JSON.parse(root.sapWasmPrepareSetup(this.guid, certificate));
-          if (preparation.error) throw new Error(preparation.error);
-
-          const reply = await exchangeSetup(proxyBase, preparation.requestBase64);
-          const completion = JSON.parse(root.sapWasmFinishSetup(reply));
-          if (completion.error) throw new Error(completion.error);
-          if (completion.ready !== true) throw new Error("SAP signer setup did not complete");
-
-          this.initialized = true;
-          return true;
-        } catch (error) {
-          root.sapWasmClose();
-          throw error;
-        }
-      });
-    }
-
-    sign(bodyBase64) {
-      return this.enqueue(async () => {
-        if (!this.initialized) throw new Error("SAP signer is not initialized");
-        if (typeof bodyBase64 !== "string" || bodyBase64.length === 0) {
-          throw new TypeError("body Base64 must be a non-empty string");
-        }
-
-        const result = JSON.parse(root.sapWasmSign(bodyBase64));
-        if (result.error) throw new Error(result.error);
-        if (typeof result.signatureBase64 !== "string" || result.signatureBase64.length === 0) {
-          throw new Error("SAP signer returned an empty signature");
-        }
-
-        return result.signatureBase64;
-      });
-    }
-
-    close() {
-      return this.enqueue(async () => {
-        if (!this.initialized) return false;
-
-        const result = JSON.parse(root.sapWasmClose());
-        if (result.error) throw new Error(result.error);
-        this.initialized = false;
-        return true;
-      });
     }
   }
 
@@ -408,60 +321,52 @@
     };
   }
 
-  async function createSapSigner(guid, options) {
-    const signer = new SapSigner(guid, options || {});
-    await signer.initialize();
-    return signer;
+  let setupPending = false;
+  let signerReady = false;
+
+  async function sapPrepare(guid, certificate) {
+    if (setupPending || signerReady) throw new Error("SAP signer is already initialized");
+    await initialize({});
+    const preparation = JSON.parse(root.sapWasmPrepareSetup(guid, certificate));
+    if (preparation.error) throw new Error(preparation.error);
+    if (typeof preparation.requestBase64 !== "string" || !preparation.requestBase64) {
+      throw new Error("SAP signer returned an empty setup request");
+    }
+    setupPending = true;
+    return preparation.requestBase64;
   }
 
-  function sapInitialize(guid, options) {
-    if (currentSigner) return Promise.reject(new Error("SAP signer is already initialized"));
-    currentSigner = new SapSigner(guid, options || {});
-    return currentSigner.initialize().catch(error => {
-      currentSigner = null;
-      throw error;
-    });
+  function sapFinish(reply) {
+    if (!setupPending) throw new Error("SAP setup state is not initialized");
+    const completion = JSON.parse(root.sapWasmFinishSetup(reply));
+    if (completion.error) throw new Error(completion.error);
+    if (completion.ready !== true) throw new Error("SAP signer setup did not complete");
+    setupPending = false;
+    signerReady = true;
+    return "ready";
   }
 
-  function sapSign(bodyBase64) {
-    if (!currentSigner) return Promise.reject(new Error("SAP signer is not initialized"));
-    return currentSigner.sign(bodyBase64);
-  }
-
-  // Compatibility/control path matching the original one-shot ordering:
-  // setup completion and body signing happen inside one Go/WASM call, then
-  // the signer state is destroyed immediately.
-  function sapSignOnce(guid, bodyBase64, options) {
-    return (async () => {
-      if (typeof bodyBase64 !== "string" || bodyBase64.length === 0) {
-        throw new TypeError("body Base64 must be a non-empty string");
-      }
-
-      const signer = new SapSigner(guid, options || {});
-      try {
-        await initialize(signer.options);
-        const proxyBase = signer.options.proxyURL || DEFAULT_PROXY_URL;
-        const certificate = await requestCertificate(proxyBase);
-        const preparation = JSON.parse(root.sapWasmPrepareSetup(signer.guid, certificate, bodyBase64));
-        if (preparation.error) throw new Error(preparation.error);
-        const reply = await exchangeSetup(proxyBase, preparation.requestBase64);
-        const result = JSON.parse(root.sapWasmFinishSetupAndSign(reply));
-        if (result.error) throw new Error(result.error);
-        return result.signatureBase64;
-      } finally {
-        root.sapWasmClose();
-      }
-    })();
+  async function sapSign(bodyBase64) {
+    if (!signerReady) throw new Error("SAP signer is not initialized");
+    if (typeof bodyBase64 !== "string" || bodyBase64.length === 0) {
+      throw new TypeError("body Base64 must be a non-empty string");
+    }
+    const result = JSON.parse(root.sapWasmSign(bodyBase64));
+    if (result.error) throw new Error(result.error);
+    if (typeof result.signatureBase64 !== "string" || result.signatureBase64.length === 0) {
+      throw new Error("SAP signer returned an empty signature");
+    }
+    return result.signatureBase64;
   }
 
   function sapClose() {
-    if (!currentSigner) return Promise.resolve(false);
-    const signer = currentSigner;
-    currentSigner = null;
-    return signer.close();
+    if (!setupPending && !signerReady) return;
+    setupPending = false;
+    signerReady = false;
+    const result = JSON.parse(root.sapWasmClose());
+    if (result.error) throw new Error(result.error);
   }
 
-  const FINISH_URL = "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish";
   const STORE_SCOPE = -1n;
   const NOT_PROVISIONED_CODE = -45061;
   const textEncoder = new TextEncoder();
@@ -482,123 +387,6 @@
       throw new Error("Invalid canonical base64 encoding");
     }
     return decoded;
-  }
-
-  function decodeXmlEntities(text) {
-    return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);/g, (_, entity) => {
-      if (entity === "lt") return "<";
-      if (entity === "gt") return ">";
-      if (entity === "amp") return "&";
-      if (entity === "quot") return "\"";
-      if (entity === "apos") return "'";
-      const code = entity.startsWith("#x") ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    });
-  }
-
-  function escapeXml(text) {
-    return String(text)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&apos;");
-  }
-
-  function encodeFinishPlist(clientDataBase64, guid) {
-    return [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-      '<plist version="1.0"><dict>',
-      "<key>clientData</key><string>" + escapeXml(clientDataBase64) + "</string>",
-      "<key>guid</key><string>" + escapeXml(guid) + "</string>",
-      "</dict></plist>"
-    ].join("");
-  }
-
-  function parseXmlPlistDict(xmlText) {
-    if (typeof xmlText !== "string" || xmlText.length === 0) throw new Error("Empty plist response");
-    const lower = xmlText.slice(0, 512).toLowerCase();
-    if (lower.includes("<html") || lower.includes("<script")) throw new Error("Unexpected HTML response");
-
-    const tokens = [];
-    const pattern = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<\/?([A-Za-z0-9_:-]+)(?:\s[^>]*)?>|([^<]+)/g;
-    let match;
-    while ((match = pattern.exec(xmlText)) !== null) {
-      const full = match[0];
-      if (full.startsWith("<!--") || full.startsWith("<?") || full.startsWith("<!DOCTYPE")) continue;
-      if (match[1] !== undefined) {
-        tokens.push({ kind: "text", value: match[1] });
-      } else if (match[2] !== undefined) {
-        const selfClosing = full.endsWith("/>");
-        const closing = full.startsWith("</");
-        tokens.push({ kind: closing ? "close" : (selfClosing ? "empty" : "open"), tag: match[2] });
-      } else if (match[3] !== undefined) {
-        tokens.push({ kind: "text", value: decodeXmlEntities(match[3]) });
-      }
-    }
-
-    let pos = 0;
-    function readTextUntil(closeTag) {
-      let acc = "";
-      while (pos < tokens.length) {
-        const tok = tokens[pos++];
-        if (tok.kind === "close" && tok.tag === closeTag) return acc;
-        if (tok.kind === "text") acc += tok.value;
-      }
-      throw new Error("Unterminated tag: " + closeTag);
-    }
-
-    function parseValue() {
-      while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
-      if (pos >= tokens.length) throw new Error("Unexpected end of plist");
-      const tok = tokens[pos++];
-      if (tok.kind === "empty") {
-        if (tok.tag === "true") return true;
-        if (tok.tag === "false") return false;
-        if (tok.tag === "string" || tok.tag === "data") return "";
-        if (tok.tag === "dict") return {};
-        if (tok.tag === "array") return [];
-        return null;
-      }
-      if (tok.kind !== "open") throw new Error("Unexpected plist token");
-      if (tok.tag === "string" || tok.tag === "data") return readTextUntil(tok.tag);
-      if (tok.tag === "integer" || tok.tag === "real" || tok.tag === "date") return readTextUntil(tok.tag).trim();
-      if (tok.tag === "dict") {
-        const out = {};
-        while (pos < tokens.length) {
-          while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
-          if (pos >= tokens.length) throw new Error("Unterminated dict");
-          if (tokens[pos].kind === "close" && tokens[pos].tag === "dict") { pos++; return out; }
-          const keyTok = tokens[pos++];
-          if (keyTok.tag !== "key") throw new Error("Expected plist key");
-          const key = keyTok.kind === "empty" ? "" : readTextUntil("key");
-          out[key] = parseValue();
-        }
-        throw new Error("Unterminated dict");
-      }
-      if (tok.tag === "array") {
-        const arr = [];
-        while (pos < tokens.length) {
-          while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
-          if (pos >= tokens.length) throw new Error("Unterminated array");
-          if (tokens[pos].kind === "close" && tokens[pos].tag === "array") { pos++; return arr; }
-          arr.push(parseValue());
-        }
-        throw new Error("Unterminated array");
-      }
-      readTextUntil(tok.tag);
-      return null;
-    }
-
-    for (let i = 0; i < tokens.length; i++) {
-      if ((tokens[i].kind === "open" || tokens[i].kind === "empty") && tokens[i].tag === "dict") {
-        pos = i;
-        const parsed = parseValue();
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-      }
-    }
-    throw new Error("No dictionary found in plist");
   }
 
   function parseInputState(stateJson) {
@@ -1326,8 +1114,11 @@
     });
   }
 
-  function sapStoreProvision(stateJson, challengeBase64, guid, options) {
+  let pendingStoreProvision = null;
+
+  function sapStorePrepareProvision(stateJson, challengeBase64, guid) {
     return enqueueStoreProof(async () => {
+      if (pendingStoreProvision) throw new Error("Store provisioning is already pending");
       const { identifier, files } = parseInputState(stateJson);
       if (typeof guid !== "string") throw new TypeError("guid must be a string");
       const normalizedGuid = guid.trim().replace(/:/g, "").toUpperCase();
@@ -1338,11 +1129,10 @@
         throw new TypeError("Invalid Store challenge length");
       }
       const challengeBytes = strictBase64ToBytes(challengeBase64, false);
-      const opts = options || {};
       let runtime;
       let started;
       try {
-        runtime = await ensureStoreRuntime(identifier, files, opts);
+        runtime = await ensureStoreRuntime(identifier, files, {});
         started = runtime.startProvisioning(challengeBytes);
       } catch (err) {
         if (files.size === 0) throw err;
@@ -1350,36 +1140,24 @@
           storeRuntimeInstance.close();
           storeRuntimeInstance = null;
         }
-        runtime = await ensureStoreRuntime(identifier, new Map(), opts);
+        runtime = await ensureStoreRuntime(identifier, new Map(), {});
         started = runtime.startProvisioning(challengeBytes);
       }
-      const { cpim, session } = started;
+      pendingStoreProvision = { runtime, session: started.session };
+      return bytesToBase64(started.cpim);
+    });
+  }
+
+  function sapStoreFinishProvision(settingInfo, transportKey) {
+    return enqueueStoreProof(async () => {
+      if (!pendingStoreProvision) throw new Error("Store provisioning is not pending");
+      const { runtime, session } = pendingStoreProvision;
+      pendingStoreProvision = null;
       let completed = false;
       try {
-        const proxyBase = opts.proxyURL || DEFAULT_PROXY_URL;
-        const bodyXml = encodeFinishPlist(bytesToBase64(cpim), normalizedGuid);
-        const response = await fetch(proxyURL(proxyBase, FINISH_URL), {
-          method: "POST",
-          headers: { "Content-Type": "application/x-apple-plist" },
-          body: textEncoder.encode(bodyXml)
-        });
-        if (response.status !== 200) {
-          throw new Error("Store provisioning endpoint returned HTTP " + response.status);
-        }
-        const rawBytes = new Uint8Array(await response.arrayBuffer());
-        if (rawBytes.length === 0 || rawBytes.length > 1048576) {
-          throw new Error("Invalid Store provisioning response size");
-        }
-        const rawDict = parseXmlPlistDict(textDecoder.decode(rawBytes));
-        const dict = (rawDict && typeof rawDict.Protocol === "object" && rawDict.Protocol && !Array.isArray(rawDict.Protocol))
-          ? rawDict.Protocol
-          : rawDict;
-        if (typeof dict.settingInfo !== "string" || typeof dict.transportKey !== "string") {
-          throw new Error("Store provisioning response lacks settingInfo or transportKey");
-        }
-        const ptmBytes = strictBase64ToBytes(dict.settingInfo, true);
-        const tkBytes = strictBase64ToBytes(dict.transportKey, true);
-        runtime.endProvisioning(session, ptmBytes, tkBytes);
+        const ptm = strictBase64ToBytes(settingInfo, true);
+        const key = strictBase64ToBytes(transportKey, true);
+        runtime.endProvisioning(session, ptm, key);
         completed = true;
       } finally {
         if (!completed) {
@@ -1396,12 +1174,11 @@
 
   root.loadSapSigner = loadSapSigner;
   root.sapGenerateKBSync = sapGenerateKBSync;
-  root.createSapSigner = createSapSigner;
-  root.SapSigner = SapSigner;
-  root.sapInitialize = sapInitialize;
+  root.sapPrepare = sapPrepare;
+  root.sapFinish = sapFinish;
   root.sapSign = sapSign;
-  root.sapSignOnce = sapSignOnce;
   root.sapClose = sapClose;
   root.sapStoreProofHeaders = sapStoreProofHeaders;
-  root.sapStoreProvision = sapStoreProvision;
+  root.sapStorePrepareProvision = sapStorePrepareProvision;
+  root.sapStoreFinishProvision = sapStoreFinishProvision;
 })(typeof globalThis === "undefined" ? window : globalThis);

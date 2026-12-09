@@ -48,6 +48,8 @@ const timeout = setTimeout(() => { console.error('Runtime initialization exceede
   assert.equal(WebAssembly.validate(wasm), true);
   vm.runInContext(fs.readFileSync(path.join(runtime, 'sap-signer.js'), 'utf8'), context, { filename: 'sap-signer.js' });
   await assert.rejects(context.sapSign('YQ=='), /not initialized/);
+  assert.throws(() => context.sapFinish('YQ=='), /not initialized/);
+  await assert.rejects(context.sapStoreFinishProvision('YQ==', 'Yg=='), /not pending/);
   await assert.rejects(context.sapGenerateKBSync('invalid', '123'), /six hexadecimal/);
   await assert.rejects(context.sapGenerateKBSync('AABBCCDDEEFF', '0'), /nonzero/);
   await assert.rejects(context.sapGenerateKBSync('AABBCCDDEEFF', '18446744073709551616'), /nonzero/);
@@ -65,12 +67,14 @@ const timeout = setTimeout(() => { console.error('Runtime initialization exceede
   assert.equal(context.unicornModule, module, 'A repeated load must reuse the initialized runtime');
   assert.equal(wasmFetches, 1, 'WASM must not be fetched again for the warm load');
   assert.equal(typeof context.sapStoreProofHeaders, 'function', 'sapStoreProofHeaders must exist');
-  assert.equal(typeof context.sapStoreProvision, 'function', 'sapStoreProvision must exist');
+  for (const name of ['sapPrepare', 'sapFinish', 'sapStorePrepareProvision', 'sapStoreFinishProvision']) {
+    assert.equal(typeof context[name], 'function', name + ' must exist');
+  }
   await assert.rejects(context.sapStoreProofHeaders('{"identifier":"invalid","files":{}}'), /16 hexadecimal/);
   await assert.rejects(context.sapStoreProofHeaders('{"identifier":"0123456789abcdef","files":{"../bad":"YQ=="}}'), /Unsafe/);
   await assert.rejects(context.sapStoreProofHeaders('{"identifier":"0123456789abcdef","files":{"adi.pb":"!!!"}}'), /base64/);
-  await assert.rejects(context.sapStoreProvision('{"identifier":"0123456789abcdef","files":{}}', 'YQ==', 'bad-guid'), /12 hexadecimal/);
-  await assert.rejects(context.sapStoreProvision('{"identifier":"0123456789abcdef","files":{}}', 'YR==', 'AABBCCDDEEFF'), /base64/);
+  await assert.rejects(context.sapStorePrepareProvision('{"identifier":"0123456789abcdef","files":{}}', 'YQ==', 'bad-guid'), /12 hexadecimal/);
+  await assert.rejects(context.sapStorePrepareProvision('{"identifier":"0123456789abcdef","files":{}}', 'YR==', 'AABBCCDDEEFF'), /base64/);
   const storeColdStart = performance.now();
   const unprovisionedRaw = await context.sapStoreProofHeaders(JSON.stringify({ identifier: '0123456789abcdef', files: {} }));
   const storeColdMs = performance.now() - storeColdStart;
@@ -94,11 +98,11 @@ const timeout = setTimeout(() => { console.error('Runtime initialization exceede
     assert.equal(recreated.state.identifier, altId);
   }
   await assert.rejects(
-    context.sapStoreProvision(JSON.stringify(unprovisioned.state), Buffer.from('invalid-challenge-bytes').toString('base64'), 'AA:BB:CC:DD:EE:FF'),
+    context.sapStorePrepareProvision(JSON.stringify(unprovisioned.state), Buffer.from('invalid-challenge-bytes').toString('base64'), 'AA:BB:CC:DD:EE:FF'),
     /provisioning start failed/
   );
   await assert.rejects(
-    context.sapStoreProvision(
+    context.sapStorePrepareProvision(
       JSON.stringify({ identifier: '0123456789abcdef', files: { 'adi.pb': Buffer.from('corrupt-state').toString('base64') } }),
       Buffer.from('invalid-challenge-bytes').toString('base64'),
       'AA:BB:CC:DD:EE:FF'
@@ -106,6 +110,38 @@ const timeout = setTimeout(() => { console.error('Runtime initialization exceede
     /provisioning start failed/
   );
   assert.equal(JSON.parse(await context.sapStoreProofHeaders(JSON.stringify(unprovisioned.state))).provisioned, false);
+  // Fake only the Apple cryptographic responses. The real wrapper must keep
+  // the phases explicit and request no new URL while preparing or signing.
+  const signerPhases = [];
+  context.sapWasmPrepareSetup = (guid, certificate) => {
+    assert.equal(guid, 'AABBCCDDEEFF');
+    assert.equal(certificate, 'Y2VydA==');
+    signerPhases.push('prepare');
+    return JSON.stringify({ requestBase64: 'c2V0dXA=' });
+  };
+  context.sapWasmFinishSetup = reply => {
+    assert.equal(reply, 'cmVwbHk=');
+    signerPhases.push('finish');
+    return JSON.stringify({ ready: true });
+  };
+  context.sapWasmSign = payload => {
+    assert.equal(payload, 'Zml4dHVyZQ==');
+    signerPhases.push('sign');
+    return JSON.stringify({ signatureBase64: 'c2ln' });
+  };
+  context.sapWasmClose = () => {
+    signerPhases.push('close');
+    return JSON.stringify({ closed: true });
+  };
+  assert.equal(await context.sapPrepare('AABBCCDDEEFF', 'Y2VydA=='), 'c2V0dXA=');
+  await assert.rejects(context.sapSign('Zml4dHVyZQ=='), /not initialized/);
+  assert.equal(context.sapFinish('cmVwbHk='), 'ready');
+  assert.equal(await context.sapSign('Zml4dHVyZQ=='), 'c2ln');
+  context.sapClose();
+  assert.deepEqual(signerPhases, ['prepare', 'finish', 'sign', 'close']);
+  assert.equal(wasmFetches, 1);
+  assert.equal(soFetches, 2);
+  console.log('PASS: isolated handshake wrapper with mock Apple responses');
   console.log('PASS: WASM validation, SAP + Store proof runtime initialization, JIT threshold loop, hook cleanup, and precondition checks');
   console.log(`SAP runtime load: cold ${coldMs.toFixed(1)} ms; warm ${warmMs.toFixed(3)} ms.`);
   console.log(`Store proof load: cold ${storeColdMs.toFixed(1)} ms; warm ${storeWarmMs.toFixed(3)} ms (Node offline).`);

@@ -1,8 +1,8 @@
-name: Build iPadn v2.3.5 Lite
+name: Build iPadn v2.3.5 SAP isolated Lite
 
 on:
   push:
-    branches: [codex/ipadn-v235-build]
+    branches: [codex/ipadn-v235-sap-isolation]
 
 permissions:
   contents: read
@@ -12,7 +12,8 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 35
     env:
-      SOURCE_COMMIT: c7be4032b9bd1599f5e03a8f49bd130920790a70
+      SOURCE_COMMIT: ${{ github.sha }}
+      UPSTREAM_SOURCE: c7be4032b9bd1599f5e03a8f49bd130920790a70
       ZIPFOUNDATION_COMMIT: 02b6abe5f6eef7e3cbd5f247c5cc24e246efcfe0
       IPADN_REQUIRE_NATIVE: '1'
       IPADN_REQUIRE_MACPKG: '1'
@@ -22,10 +23,9 @@ jobs:
         working-directory: iPadn-iOS
         shell: bash
     steps:
-      - name: Check out the reviewed upstream commit
+      - name: Check out the isolated source commit
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          repository: mengangs/ipadn
           ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
 
@@ -68,13 +68,13 @@ jobs:
           assert len(pins) == 1 and pins[0]['identity'] == 'zipfoundation', pins
           assert pins[0]['state']['revision'] == os.environ['ZIPFOUNDATION_COMMIT'], pins
           PY
-          python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-2.3.5-lite-ci-unsigned.ipa
-          python3 scripts/verify_ipa.py --lite --min-sdk 26.0 build/iPadn-2.3.5-lite-ci-unsigned.ipa
+          python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-2.3.5-lite-sap-isolation-unsigned.ipa
+          python3 scripts/verify_ipa.py --lite --min-sdk 26.0 build/iPadn-2.3.5-lite-sap-isolation-unsigned.ipa
           cd build
-          shasum -a 256 iPadn-2.3.5-lite-ci-unsigned.ipa > SHA256SUMS
+          shasum -a 256 iPadn-2.3.5-lite-sap-isolation-unsigned.ipa > SHA256SUMS
           {
-            printf 'Upstream source %s\n' "$SOURCE_COMMIT"
-            printf 'Workflow commit %s\n' "$GITHUB_SHA"
+            printf 'Upstream source %s\n' "$UPSTREAM_SOURCE"
+            printf 'Isolated source and workflow commit %s\n' "$SOURCE_COMMIT"
             printf 'ZIPFoundation %s\n' "$ZIPFOUNDATION_COMMIT"
             xcodebuild -version
             sw_vers
@@ -85,9 +85,9 @@ jobs:
       - name: Upload the verified unsigned IPA
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ipadn-v2.3.5-lite
+          name: ipadn-v2.3.5-lite-sap-isolation
           path: |
-            iPadn-iOS/build/iPadn-2.3.5-lite-ci-unsigned.ipa
+            iPadn-iOS/build/iPadn-2.3.5-lite-sap-isolation-unsigned.ipa
             iPadn-iOS/build/SHA256SUMS
             iPadn-iOS/build/build-provenance.txt
             iPadn-iOS/build/ipa-lite-verification.json
